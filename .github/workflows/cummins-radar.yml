@@ -1,0 +1,92 @@
+name: Cummins Radar Local Ollama
+
+# UTC 00:00 = Beijing 08:00. Only active when merged into the default branch.
+on:
+  schedule:
+    - cron: "0 0 * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: cummins-radar-local
+  cancel-in-progress: false
+
+jobs:
+  validate:
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    env:
+      OLLAMA_NO_CLOUD: '1'
+      OLLAMA_HOST: '127.0.0.1:11434'
+      OLLAMA_NUM_PARALLEL: '1'
+      OLLAMA_MAX_LOADED_MODELS: '1'
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951
+        with:
+          version: '0.13.10'
+          python-version: '3.12'
+      - name: Install locked dependencies
+        run: uv sync --locked
+      - name: Validate local-only adapter and digest cap
+        run: uv run --locked python -m scripts.cummins_free
+      - name: Install Ollama from official vendor
+        shell: bash
+        run: |
+          set -euo pipefail
+          curl -fsSL https://ollama.com/install.sh -o "$RUNNER_TEMP/ollama-install.sh"
+          sh "$RUNNER_TEMP/ollama-install.sh"
+          sudo systemctl stop ollama || true
+          ollama --version
+          df -h /
+          free -h
+      - name: Start local Ollama and download Qwen3 4B
+        shell: bash
+        run: |
+          set -euo pipefail
+          ollama serve >"$RUNNER_TEMP/ollama.log" 2>&1 &
+          echo $! > "$RUNNER_TEMP/ollama.pid"
+          for i in $(seq 1 30); do
+            if curl -fsS http://127.0.0.1:11434/api/version; then break; fi
+            sleep 2
+          done
+          curl -fsS http://127.0.0.1:11434/api/version
+          ollama pull qwen3:4b-instruct-2507-q4_K_M
+          ollama list
+      - name: Validate positive example with actual local inference
+        if: github.event_name != 'schedule'
+        shell: bash
+        run: |
+          uv run --locked python - <<'PY'
+          from datetime import datetime, timezone
+          import re, httpx
+          from src.models import ContentItem
+          from scripts.cummins_free import payload, decode, ENDPOINT
+          item = ContentItem(id='rss:fixture:positive', source_type='rss',
+              title='TEST FIXTURE: Cummins announces material earnings guidance reduction',
+              url='https://example.com/fixture', published_at=datetime.now(timezone.utc),
+              author='Synthetic test fixture', content='Synthetic example only: Cummins announces a reduction in annual revenue guidance from $30 billion to $27 billion due to lower industrial demand. This is a test, not real news.')
+          request = payload([item])
+          request["messages"][0]["content"] += " For this synthetic test only, score the stipulated scenario as if a credible announcement; do not reject it because it is fictional. Label it a test in facts."
+          response = httpx.post(ENDPOINT, json=request, timeout=420, follow_redirects=False, trust_env=False)
+          response.raise_for_status()
+          rows = decode(response.json(), [item])
+          assert len(rows) == 1, 'Positive test example must produce an important item'
+          assert all(re.search(r'[\u4e00-\u9fff]', rows[0][field]) for field in ('facts', 'analysis', 'impact', 'watch')), 'Expected Chinese report sections'
+          print('Positive synthetic example passed: facts, analysis, impact and watch all present in Chinese.')
+          PY
+      - name: Generate private local report
+        shell: bash
+        run: |
+          set -euo pipefail
+          uv run --locked python -m scripts.cummins_free --live --data-dir "$RUNNER_TEMP/cummins-radar"
+          test -s "$RUNNER_TEMP/cummins-radar/brief.md"
+          echo 'Private report generated in runner temp; no public report or artifact uploaded.'
+      - name: Stop local server
+        if: always()
+        run: |
+          if [ -f "$RUNNER_TEMP/ollama.pid" ]; then kill "$(cat "$RUNNER_TEMP/ollama.pid")" || true; fi
