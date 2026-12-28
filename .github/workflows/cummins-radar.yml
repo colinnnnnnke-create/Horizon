@@ -1,18 +1,14 @@
 name: Cummins Radar Test
 
-# Scheduled execution is intentionally disabled pending a successful live test.
+# Keep scheduling disabled until a successful live integration test.
 on:
   push:
     branches: [cummins-intelligence]
     paths:
       - scripts/cummins_radar.py
+      - scripts/cummins_free.py
       - .github/workflows/cummins-radar.yml
   workflow_dispatch:
-    inputs:
-      live:
-        description: Run the live news and AI pipeline (requires API credentials)
-        type: boolean
-        default: false
 
 permissions:
   contents: read
@@ -33,25 +29,18 @@ jobs:
         with:
           version: '0.13.10'
           python-version: '3.12'
-      - name: Install locked dependencies
-        run: uv sync --locked
-      - name: Validate profile, configuration and digest cap
-        run: uv run --locked python -m scripts.cummins_radar --validate-only
-      - name: Live integration test (no public report or delivery)
-        if: ${{ github.event_name == 'workflow_dispatch' && inputs.live }}
+      - name: Validate configuration, free route, limits and dedup
+        run: uv run --locked python -m scripts.cummins_free
+      - name: Live integration test (free only, no public report)
         env:
-          RADAR_AI_PROVIDER: ${{ vars.RADAR_AI_PROVIDER }}
-          RADAR_AI_MODEL: ${{ vars.RADAR_AI_MODEL }}
           RADAR_AI_KEY: ${{ secrets.RADAR_AI_KEY }}
         shell: bash
         run: |
           set -euo pipefail
-          if [[ -z "$RADAR_AI_PROVIDER" || -z "$RADAR_AI_MODEL" || -z "$RADAR_AI_KEY" ]]; then
-            echo 'Missing RADAR_AI_PROVIDER, RADAR_AI_MODEL or RADAR_AI_KEY.'
+          if [[ -z "$RADAR_AI_KEY" ]]; then
+            echo 'LIVE TEST NOT RUN: add repository secret RADAR_AI_KEY and rerun.'
             exit 1
           fi
-          if ! uv run --locked python -m scripts.cummins_radar --live --data-dir "$RUNNER_TEMP/cummins-radar" >"$RUNNER_TEMP/radar.log" 2>&1; then
-            echo 'Live integration test failed. Check credentials and source availability.'
-            exit 1
-          fi
-          echo 'Pipeline completed without publishing reports. Verify a live report before scheduling.'
+          uv run --locked python -m scripts.cummins_free --live --require-news --data-dir "$RUNNER_TEMP/cummins-radar"
+          test -s "$RUNNER_TEMP/cummins-radar/brief.md"
+          echo 'LIVE TEST PASSED: real RSS news and free-only AI report generated.'
