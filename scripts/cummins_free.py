@@ -1,8 +1,7 @@
-"""OpenRouter free-only batch adapter for the existing Horizon profile."""
+"""Local Ollama batch adapter for the existing Horizon profile."""
 import argparse
 import asyncio
 import json
-import os
 import re
 from datetime import datetime, timedelta, timezone
 from difflib import SequenceMatcher
@@ -14,10 +13,10 @@ from rich.console import Console
 from src.scrapers.collector import SourceCollector
 from scripts.cummins_radar import prepare, validate, MATCH, ANALYSIS, ENRICHMENT
 
-MODEL = "openrouter/free"
-ENDPOINT = "https://openrouter.ai/api/v1/chat/completions"
-BATCH = 8
-MAX_CALLS = 5
+MODEL = "qwen3:4b-instruct-2507-q4_K_M"
+ENDPOINT = "http://127.0.0.1:11434/api/chat"
+BATCH = 5
+MAX_CALLS = 4
 MAX_ITEMS = 15
 
 
@@ -43,15 +42,18 @@ def payload(batch):
             {"id": i, "title": item.title[:300], "date": item.published_at.isoformat(),
              "publisher": str(item.metadata.get("source_name") or item.author or "RSS")[:100],
              "evidence": (item.content or "")[:900]} for i, item in enumerate(batch)], ensure_ascii=False)}],
-        "response_format": {"type": "json_object"}, "max_tokens": 3500, "temperature": .2}
+        "stream": False, "think": False,
+        "format": {"type": "object", "properties": {"items": {"type": "array", "items": {
+            "type": "object", "properties": {"id": {"type": "integer"}, "score": {"type": "number"},
+                **{k: {"type": "string"} for k in ("facts", "analysis", "impact", "watch", "event_key")}},
+            "required": ["id", "score", "facts", "analysis", "impact", "watch", "event_key"]}}}, "required": ["items"]},
+        "options": {"num_ctx": 8192, "num_predict": 2200, "temperature": 0.1}}
 
 
 def decode(data, batch):
-    if float((data.get("usage") or {}).get("cost") or 0) > 0:
-        raise RuntimeError("Unexpected cost: stopping")
-    if data.get("error") or data["choices"][0].get("finish_reason") == "length":
+    if data.get("error") or not data.get("done") or data.get("done_reason") == "length":
         raise RuntimeError("Model output failed or truncated")
-    rows = json.loads(data["choices"][0]["message"]["content"])["items"]
+    rows = json.loads(data["message"]["content"])["items"]
     if not isinstance(rows, list):
         raise ValueError("Expected item array")
     out, seen = [], set()
@@ -82,9 +84,6 @@ def select(rows):
 
 
 async def live(config, root, require_news):
-    key = os.environ.get("RADAR_AI_KEY")
-    if not key:
-        raise RuntimeError("Missing RADAR_AI_KEY")
     collector = SourceCollector(config, Console(), {"warning": "!", "fetch": ">", "detail": "-"})
     report = await collector.fetch(datetime.now(timezone.utc) - timedelta(hours=24))
     if report.all_failed or not report.outcomes:
@@ -93,16 +92,16 @@ async def live(config, root, require_news):
     if require_news and not items:
         raise RuntimeError("No live news: cannot validate AI integration")
     rows, calls = [], 0
-    async with httpx.AsyncClient(timeout=120, follow_redirects=False) as client:
+    async with httpx.AsyncClient(timeout=420, follow_redirects=False, trust_env=False) as client:
         for offset in range(0, len(items), BATCH):
             if calls >= MAX_CALLS:
                 break
             batch = items[offset:offset+BATCH]
             calls += 1
-            # Fixed free router; never pass paid fallbacks or plugins.
-            response = await client.post(ENDPOINT, headers={"Authorization": "Bearer " + key}, json=payload(batch))
+            # Fixed local Ollama endpoint. No remote fallback, API key, or cloud service.
+            response = await client.post(ENDPOINT, json=payload(batch))
             if response.status_code != 200:
-                raise RuntimeError(f"Free request stopped: HTTP {response.status_code}")
+                raise RuntimeError(f"Local Ollama request stopped: HTTP {response.status_code}")
             rows.extend(decode(response.json(), batch))
     selected = select(rows)
     root.mkdir(parents=True, exist_ok=True)
@@ -117,21 +116,22 @@ async def live(config, root, require_news):
     if not selected:
         lines.append("今日未筛选出符合重要性标准的信息。")
     (root / "brief.md").write_text("\n\n".join(lines), encoding="utf-8")
-    print(f"Collection {report.status}; fetched {report.total_fetched}; free calls {calls}; selected {len(selected)}")
+    print(f"Collection {report.status}; fetched {report.total_fetched}; local calls {calls}; selected {len(selected)}")
 
 
 def self_test():
-    assert payload([])["model"] == "openrouter/free"
+    assert payload([])["model"] == MODEL
+    assert ENDPOINT == "http://127.0.0.1:11434/api/chat"
     assert not {"plugins", "models"}.intersection(payload([]))
     assert len(select([{"score": 8, "event_key": str(i)} for i in range(30)])) == 15
     assert len(select([{"score": 8, "event_key": "same"}] * 20)) == 1
     try:
-        decode({"usage": {"cost": 0.01}}, [])
+        decode({"error": "test failure"}, [])
     except RuntimeError:
         pass
     else:
-        raise AssertionError("Nonzero cost was not rejected")
-    print("Free route, report cap, dedup and cost guard validated")
+        raise AssertionError("Local inference error not rejected")
+    print("Local route, report cap, dedup and error guard validated")
 
 
 def main():
@@ -141,7 +141,7 @@ def main():
     parser.add_argument("--data-dir", default="data/cummins-radar")
     args = parser.parse_args()
     with TemporaryDirectory() as tmp:
-        config = prepare(Path(tmp), "openai", MODEL)
+        config = prepare(Path(tmp), "ollama", MODEL)
         validate(config)
         self_test()
         if args.live:
