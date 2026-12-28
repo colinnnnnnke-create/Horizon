@@ -34,6 +34,17 @@ jobs:
         run: uv sync --locked
       - name: Validate local-only adapter and digest cap
         run: uv run --locked python -m scripts.cummins_free
+      - name: Check private email configuration
+        env:
+          RADAR_MAIL_ADDRESS: ${{ secrets.RADAR_MAIL_ADDRESS }}
+          RADAR_MAIL_APP_PASSWORD: ${{ secrets.RADAR_MAIL_APP_PASSWORD }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [[ -z "$RADAR_MAIL_ADDRESS" || -z "$RADAR_MAIL_APP_PASSWORD" ]]; then
+            echo "Email credentials are not configured; no mail sent."
+            exit 1
+          fi
       - name: Install Ollama from official vendor
         shell: bash
         run: |
@@ -86,6 +97,42 @@ jobs:
           uv run --locked python -m scripts.cummins_free --live --data-dir "$RUNNER_TEMP/cummins-radar"
           test -s "$RUNNER_TEMP/cummins-radar/brief.md"
           echo 'Private report generated in runner temp; no public report or artifact uploaded.'
+      - name: Send private report by iCloud SMTP
+        env:
+          RADAR_MAIL_ADDRESS: ${{ secrets.RADAR_MAIL_ADDRESS }}
+          RADAR_MAIL_APP_PASSWORD: ${{ secrets.RADAR_MAIL_APP_PASSWORD }}
+        shell: bash
+        run: |
+          uv run --locked python - <<'PY'
+          import os, ssl, smtplib, sys
+          from pathlib import Path
+          from email.message import EmailMessage
+          from datetime import datetime
+          from zoneinfo import ZoneInfo
+          address = os.environ['RADAR_MAIL_ADDRESS'].strip()
+          password = os.environ['RADAR_MAIL_APP_PASSWORD']
+          if not address or not password or '\n' in address or '\r' in address:
+              sys.exit('Missing or invalid private SMTP configuration')
+          report = Path(os.environ['RUNNER_TEMP']) / 'cummins-radar' / 'brief.md'
+          msg = EmailMessage()
+          msg['From'] = address
+          msg['To'] = address
+          prefix = '[TEST] ' if os.environ.get('GITHUB_REF') != 'refs/heads/main' else ''
+          msg['Subject'] = prefix + 'Cummins Daily Intelligence | ' + datetime.now(ZoneInfo('Asia/Shanghai')).strftime('%Y-%m-%d')
+          msg.set_content(report.read_text(encoding='utf-8'))
+          try:
+              with smtplib.SMTP('smtp.mail.me.com', 587, timeout=45) as smtp:
+                  smtp.ehlo()
+                  smtp.starttls(context=ssl.create_default_context())
+                  smtp.ehlo()
+                  smtp.login(address, password)
+                  errors = smtp.send_message(msg, from_addr=address, to_addrs=[address])
+                  if errors:
+                      raise RuntimeError('SMTP refused recipient')
+          except Exception as exc:
+              sys.exit('Private SMTP delivery failed: ' + type(exc).__name__)
+          print('Private SMTP delivery accepted by server.')
+          PY
       - name: Stop local server
         if: always()
         run: |
