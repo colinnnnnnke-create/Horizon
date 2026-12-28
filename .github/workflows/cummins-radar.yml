@@ -1,13 +1,9 @@
 name: Cummins Radar Local Ollama
 
-# No schedule until a successful end-to-end run.
+# UTC 00:00 = Beijing 08:00. Only active when merged into the default branch.
 on:
-  push:
-    branches: [cummins-intelligence]
-    paths:
-      - scripts/cummins_radar.py
-      - scripts/cummins_free.py
-      - .github/workflows/cummins-radar.yml
+  schedule:
+    - cron: "0 0 * * *"
   workflow_dispatch:
 
 permissions:
@@ -62,6 +58,7 @@ jobs:
           ollama pull qwen3:4b-instruct-2507-q4_K_M
           ollama list
       - name: Validate positive example with actual local inference
+        if: github.event_name != 'schedule'
         shell: bash
         run: |
           uv run --locked python - <<'PY'
@@ -82,13 +79,13 @@ jobs:
           assert all(re.search(r'[\u4e00-\u9fff]', rows[0][field]) for field in ('facts', 'analysis', 'impact', 'watch')), 'Expected Chinese report sections'
           print('Positive synthetic example passed: facts, analysis, impact and watch all present in Chinese.')
           PY
-      - name: Live news and local model integration test
+      - name: Generate private local report
         shell: bash
         run: |
           set -euo pipefail
-          uv run --locked python -m scripts.cummins_free --live --require-news --data-dir "$RUNNER_TEMP/cummins-radar"
+          uv run --locked python -m scripts.cummins_free --live --data-dir "$RUNNER_TEMP/cummins-radar"
           test -s "$RUNNER_TEMP/cummins-radar/brief.md"
-          echo 'LIVE TEST PASSED: RSS news and local Ollama report generated.'
+          echo 'Private report generated in runner temp; no public report or artifact uploaded.'
       - name: Stop local server
         if: always()
         run: |
