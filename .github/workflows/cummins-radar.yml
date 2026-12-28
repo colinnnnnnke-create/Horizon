@@ -1,9 +1,9 @@
 name: Cummins Radar Local Ollama
 
-# UTC 00:00 = Beijing 08:00. Only active when merged into the default branch.
+# UTC 23:00 = Beijing 07:00 on the following day. Only active when merged into the default branch.
 on:
   schedule:
-    - cron: "0 0 * * *"
+    - cron: "0 23 * * *"
   workflow_dispatch:
 
 permissions:
