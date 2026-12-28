@@ -61,6 +61,27 @@ jobs:
           curl -fsS http://127.0.0.1:11434/api/version
           ollama pull qwen3:4b-instruct-2507-q4_K_M
           ollama list
+      - name: Validate positive example with actual local inference
+        shell: bash
+        run: |
+          uv run --locked python - <<'PY'
+          from datetime import datetime, timezone
+          import re, httpx
+          from src.models import ContentItem
+          from scripts.cummins_free import payload, decode, ENDPOINT
+          item = ContentItem(id='rss:fixture:positive', source_type='rss',
+              title='TEST FIXTURE: Cummins announces material earnings guidance reduction',
+              url='https://example.com/fixture', published_at=datetime.now(timezone.utc),
+              author='Synthetic test fixture', content='Synthetic example only: Cummins announces a reduction in annual revenue guidance from $30 billion to $27 billion due to lower industrial demand. This is a test, not real news.')
+          request = payload([item])
+          request["messages"][0]["content"] += " For this synthetic test only, score the stipulated scenario as if a credible announcement; do not reject it because it is fictional. Label it a test in facts."
+          response = httpx.post(ENDPOINT, json=request, timeout=420, follow_redirects=False, trust_env=False)
+          response.raise_for_status()
+          rows = decode(response.json(), [item])
+          assert len(rows) == 1, 'Positive test example must produce an important item'
+          assert all(re.search(r'[\u4e00-\u9fff]', rows[0][field]) for field in ('facts', 'analysis', 'impact', 'watch')), 'Expected Chinese report sections'
+          print('Positive synthetic example passed: facts, analysis, impact and watch all present in Chinese.')
+          PY
       - name: Live news and local model integration test
         shell: bash
         run: |
